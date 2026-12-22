@@ -71,7 +71,8 @@ JSON results include `ok`, `submitted`, `elapsed_ms`, `version` and, when applic
 | ---: | --- | --- |
 | 1, 64 | `local_error`, `usage` | Check input, draft and `--help`. |
 | 2 | `timeout`, `unconfirmed`, `title_unconfirmed`, `reply_too_large`, `invalid_response` | Check the target app. The action may have completed. |
-| 3, 4 | `demo_failed`, `blocked` | Check the calculation or report the block. |
+| 3, 4 | `demo_failed`, `blocked`, `clarification` | Check the calculation, report the block, or ask for a decision. Never replay the original task. |
+| 2, 75 | `stop_unconfirmed`, `pending_task`, `pending_launch` | Inspect the session, draft and actual effects. Feedback does not establish that the session stopped. Do not automatically retry or clear a marker. |
 | 69 | `title_store`, `shortcut_unavailable`, `composer_focus` | For a new task, choose `--panel` or allow a focus switch. |
 | 69, 77 | `skydive_closed`, `open_skydive`, `accessibility` | Restore the ChatGPT sidebar and run `--setup` from the same host. |
 | 75 | `busy`, `draft`, `skill_conflict` | Preserve existing work. Only `busy` with `retryable:true` permits an automatic wait and recheck. |

@@ -3,9 +3,45 @@ import SQLite3
 
 /// A marker ties the title to one request. It does not prove that the answer is true.
 struct TitleReply: Equatable {
+  enum Kind: String {
+    case answer, blocked, clarification
+  }
+
   let answer: String
-  let blocked: Bool
+  let kind: Kind
   var lines = false
+
+  func rejection() -> TitleReplyFailure? {
+    guard kind != .answer else { return nil }
+    return TitleReplyFailure(Failure(answer, 4, kind.rawValue), kind: kind, message: answer)
+  }
+
+  func stopFailure(_ failure: Failure, format: AnswerFormat) -> TitleReplyFailure? {
+    guard failure.kind == "stop_unconfirmed", failure.code == 2 else { return nil }
+    if kind != .answer {
+      return TitleReplyFailure(failure, kind: kind, message: answer)
+    }
+    // A malformed result must not replace the stop failure or be emitted as feedback.
+    do {
+      let rendered = try Answer(answer, format: lines ? .lines : format)
+      guard !clean(rendered.text).isEmpty, rendered.text.utf8.count <= TitleRequest.maxBytes else {
+        return nil
+      }
+      return TitleReplyFailure(failure, kind: kind, message: rendered.text)
+    } catch {
+      return nil
+    }
+  }
+}
+
+struct TitleReplyFailure: Error {
+  let failure: Failure
+  let feedback: [String: String]
+
+  init(_ failure: Failure, kind: TitleReply.Kind, message: String) {
+    self.failure = failure
+    feedback = ["type": kind.rawValue, "message": message, "source": "verified-title"]
+  }
 }
 
 struct TitleRequest {
@@ -20,24 +56,27 @@ struct TitleRequest {
       ? " For line breaks replace <answer> with LINES followed by a JSON array of strings."
       : ""
     return task + format.instructions
-      + " Finish silently by setting this task's title to “OK <answer> \(marker)” or “NO <reason> \(marker)” if blocked. Replace the placeholder with the complete result."
-      + multiline + " No on-screen or typed reply."
+      + " Set this task's title to OK <answer> \(marker), NO <reason> \(marker) if blocked, or ASK <question> \(marker) only if a user decision is needed. Replace the placeholder. For NO or ASK, state what you did and what remains. End without waiting. No secrets or on-screen or typed reply."
+      + multiline
   }
 
   func parse(_ title: String) -> TitleReply? {
     let suffix = " " + marker
     let bareLines = format == .text && title.hasPrefix("LINES ")
     let nestedLines = format == .text && title.hasPrefix("OK LINES [")
-    guard title.hasSuffix(suffix), bareLines || title.hasPrefix("OK ") || title.hasPrefix("NO "),
+    guard title.hasSuffix(suffix), bareLines || ["OK ", "NO ", "ASK "].contains(where: title.hasPrefix),
       title.utf8.count <= Self.maxBytes,
       title.rangeOfCharacter(from: .newlines) == nil, !title.contains("\t"), clean(title) == title
     else { return nil }
-    let text = String(title.dropFirst(bareLines ? 6 : nestedLines ? 9 : 3).dropLast(suffix.count))
+    let kind: TitleReply.Kind =
+      title.hasPrefix("NO ") ? .blocked : title.hasPrefix("ASK ") ? .clarification : .answer
+    let text = String(title.dropFirst(bareLines ? 6 : nestedLines ? 9 : kind == .clarification ? 4 : 3)
+      .dropLast(suffix.count))
     guard !text.isEmpty, text == clean(text), !text.hasSuffix("…"), !text.hasSuffix("..."),
-      !text.contains(marker), !text.contains("<answer>"), !text.contains("<reason>")
+      !text.contains(marker), !text.contains("<answer>"), !text.contains("<reason>"),
+      !text.contains("<question>")
     else { return nil }
-    return TitleReply(
-      answer: text, blocked: title.hasPrefix("NO "), lines: bareLines || nestedLines)
+    return TitleReply(answer: text, kind: kind, lines: bareLines || nestedLines)
   }
 }
 
@@ -136,15 +175,27 @@ final class TitleStore {
   private static let query = """
     SELECT id, json_extract(CAST(record AS TEXT), '$.submission_id'),
            json_extract(CAST(record AS TEXT), '$.state'),
-           json_extract(CAST(record AS TEXT), '$.title')
+           json_extract(CAST(record AS TEXT), '$.title'),
+           id = (SELECT max(id) FROM tasks)
     FROM tasks WHERE id > ?1
       AND json_extract(CAST(record AS TEXT), '$.source') = 'typed'
       AND json_extract(CAST(record AS TEXT), '$.request') = ?2 COLLATE BINARY
     LIMIT 2
     """
 
-  // Each poll ends its read transaction to see new WAL commits.
+  private var latestState: String?
+  private var isNewest = false
+  var matchedCompletion: Bool { latestState == "done" }
+  func ownsRunningTask(_ prompt: String) throws -> Bool {
+    _ = try completedTitle(prompt: prompt)
+    return isNewest && (latestState == "active" || latestState == "running")
+  }
+
+  // Clear evidence before any throwable read. Preserve the pinned identity,
+  // but never use a previous poll to authorize cleanup after a failed read.
   func completedTitle(prompt: String) throws -> String? {
+    latestState = nil
+    isNewest = false
     try verify()
     let stmt = try prepare(Self.query)
     defer { sqlite3_finalize(stmt) }
@@ -169,9 +220,12 @@ final class TitleStore {
     }
     let oversized = sqlite3_column_bytes(stmt, 3) > TitleRequest.maxBytes
     let title = text(3)
+    let newest = sqlite3_column_int(stmt, 4) == 1
     guard sqlite3_step(stmt) == SQLITE_DONE else { throw Self.changed }
     if let match, match.id != id || match.submission != submission { throw Self.changed }
     match = (id, submission)
+    latestState = state
+    isNewest = newest
     guard state == "done" else { return nil }
     if oversized {
       throw Failure(

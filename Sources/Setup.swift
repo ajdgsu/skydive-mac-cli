@@ -90,7 +90,10 @@ enum Setup {
   /// Traverse only container roles and exact button labels. Never type into ChatGPT.
   static func launchButton(_ root: AX) -> AX? {
     guard let windows = attr(root, "Windows") as? [AX] else { return nil }
-    var queue = Array(windows.prefix(4))
+    guard let focused = attr(root, "FocusedWindow"),
+      let window = windows.first(where: { CFEqual($0, focused) }) else { return nil }
+    var queue = [window]
+    var found: AX?
     var index = 0
     let deadline = now() + 1.5
     while index < min(queue.count, 1600), now() < deadline {
@@ -100,107 +103,108 @@ enum Setup {
       if role == "AXButton", on(e, "Enabled"),
         str(e, "Title") == "Open Skydive" || str(e, "Description") == "Open Skydive"
       {
-        return e
+        if found != nil { return nil }
+        found = e
       }
       if [
         "AXGroup", "AXWindow", "AXWebArea", "AXScrollArea", "AXSplitGroup", "AXToolbar",
         "AXSection",
       ].contains(role) {
-        queue.append(contentsOf: children(e).prefix(70))
+        guard let kids = attr(e, "Children") as? [AX], queue.count + kids.count <= 1600 else { return nil }
+        queue.append(contentsOf: kids)
       }
     }
-    return nil
+    return index == queue.count ? found : nil
   }
 
-  static func pressLaunchButton(_ button: AX, app: NSRunningApplication) -> Bool {
-    var names: CFArray?
-    AXUIElementCopyActionNames(button, &names)
-    if (names as? [String])?.contains("AXPress") == true {
-      return AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
+  static var launchAttempts = 0
+  static var acceptedAt: Double?
+  static let marker = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent(".skydive-mac-cli-launch.pending").path
+
+  static func launch(deadline: Double, existing: NSRunningApplication?, passive: Bool) throws -> (NSRunningApplication, Bool) {
+    var state = LaunchState(pending: FileManager.default.fileExists(atPath: marker))
+    var chat: NSRunningApplication?
+    var activated = false
+    var seen = existing
+    var dispatchedAt: Double?
+    var accepted = false
+    while now() < deadline {
+      try checkInterrupt()
+      let instances = apps(skyID)
+      switch state.next(instances: instances.count, quiet: Session.quietDesktop(1), remaining: deadline - now()) {
+      case .wait:
+        pauseFor(0.15)
+      case .yield:
+        throw Failure("Desktop busy or no unique Open Skydive control. Nothing sent.", 75, "launch_busy")
+      case .inspect:
+        guard instances.count == 1, let app = instances.first else {
+          throw Failure("Multiple Skydive instances.", 75, "multiple_instances")
+        }
+        if let seen, seen != app { throw Failure("Skydive changed.", 75, "instance_changed") }
+        seen = app
+        if !app.isFinishedLaunching { pauseFor(0.15); continue }
+        try verify(app, skyID)
+        guard apps(skyID) == [app] else { throw Failure("Skydive changed.", 75, "instance_changed") }
+        if state.pending && !passive && unlink(marker) != 0 { throw Failure("Check launch marker.", 75, "pending_launch") }
+        acceptedAt = accepted ? dispatchedAt : nil
+        return (app, state.attempts > 0 || existing == nil)
+      case .locate:
+        if passive || seen != nil { throw Failure("Skydive disappeared.", 75, "instance_changed") }
+        if chat == nil { chat = try host() }
+        guard let chat, apps(chatID) == [chat], apps(skyID).isEmpty,
+          Session.quietDesktop(1), now() < deadline else { continue }
+        if !chat.isActive && !activated {
+          activated = true
+          _ = chat.activate(options: [])
+        }
+        let root = AXUIElementCreateApplication(chat.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.5)
+        var button: AX?
+        waitFor(min(4, deadline - now()), every: 0.2) {
+          if !apps(skyID).isEmpty || !Session.quietDesktop(0.8) { return true }
+          if chat.isActive { button = launchButton(root) }
+          return button != nil
+        }
+        guard let button, let window = attr(root, "FocusedWindow") else { continue }
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(button, &names) == .success,
+          (names as? [String])?.contains("AXPress") == true else {
+          throw Failure("Pointer-only button. Open Skydive manually.", 69, "pointer_only")
+        }
+        let located = now()
+        accepted = try state.dispatch(reserve: {
+          let fd = open(marker, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+          guard fd >= 0 else { throw Failure("Check previous launch.", 75, "pending_launch") }
+          close(fd)
+        }, valid: {
+          guard let fresh = launchButton(root), CFEqual(button, fresh),
+            let current = attr(root, "FocusedWindow"), CFEqual(window, current),
+            chat.isActive, apps(chatID) == [chat], apps(skyID).isEmpty,
+            !interrupted, now() < deadline else { return false }
+          return Session.quietDesktop(now() - located + 0.8)
+        }, press: {
+          dispatchedAt = now()
+          launchAttempts += 1
+          return AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
+        })
+        if state.pending && state.attempts == 0 {
+          guard unlink(marker) == 0 else { throw Failure("Check launch marker.", 75, "pending_launch") }
+          state.cancelReservation()
+        } else if state.pending && !accepted {
+          console.note("Launch result uncertain; observing only.")
+        }
+      }
     }
-    // Some versions expose a pointer-only button. Require a fresh system-wide
-    // hit test for that exact control, not just an approximate location.
-    guard app.isActive, let pos = attr(button, "Position"), let size = attr(button, "Size"),
-      CFGetTypeID(pos) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID()
-    else { return false }
-    var p = CGPoint.zero
-    var s = CGSize.zero
-    guard AXValueGetValue(pos as! AXValue, .cgPoint, &p),
-      AXValueGetValue(size as! AXValue, .cgSize, &s), s.width > 0, s.height > 0
-    else { return false }
-    p.x += s.width / 2
-    p.y += s.height / 2
-    var hit: AX?
-    let system = AXUIElementCreateSystemWide()
-    let matched = waitFor(0.6, every: 0.05) {
-      AXUIElementCopyElementAtPosition(system, Float(p.x), Float(p.y), &hit)
-      var pid: pid_t = 0
-      guard let hit, AXUIElementGetPid(hit, &pid) == .success, pid == app.processIdentifier,
-        str(hit, "Role") == "AXButton", on(hit, "Enabled")
-      else { return false }
-      return str(hit, "Title") == "Open Skydive" || str(hit, "Description") == "Open Skydive"
-    }
-    guard matched, app.isActive, !interrupted,
-      let down = CGEvent(
-        mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: p, mouseButton: .left
-      ),
-      let up = CGEvent(
-        mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: p, mouseButton: .left)
-    else { return false }
-    for event in [down, up] {
-      event.flags = []
-      event.setIntegerValueField(.mouseEventClickState, value: 1)
-      event.post(tap: .cghidEventTap)
-    }
-    return true
+    throw Failure("Launch not confirmed. Inspect before retrying.", 75, state.pending ? "pending_launch" : "launch_busy")
   }
 
   static func resolve(_ options: Options) throws -> (NSRunningApplication, Bool) {
     try permissions(prompt: options.setup || (!options.check && !options.noLaunch))
-    let cold = apps(skyID).isEmpty
-    if cold {
-      guard !options.check && !options.noLaunch else {
-        throw Failure(
-          "Skydive is closed. Run skydive-mac-cli --setup to open it through ChatGPT.", 69,
-          "skydive_closed")
-      }
-      console.stage("Launching", live: "Opening Skydive through ChatGPT")
-      let chat = try host()
-      if apps(skyID).isEmpty {
-        _ = chat.activate(options: [])
-        waitFor(1.2, every: 0.055) { chat.isActive }
-        let root = AXUIElementCreateApplication(chat.processIdentifier)
-        AXUIElementSetMessagingTimeout(root, 0.5)
-        var button: AX?
-        waitFor(9, every: 0.35) {
-          if !apps(skyID).isEmpty { return true }
-          button = launchButton(root)
-          return button != nil
-        }
-        try checkInterrupt()
-        if apps(skyID).isEmpty {
-          guard let button, pressLaunchButton(button, app: chat)
-          else {
-            throw Failure(
-              "Show the ChatGPT sidebar, select Skydive, and finish setup. Check sign-in and availability if the button is missing.",
-              69, "open_skydive")
-          }
-        }
-      }
-      waitFor(15, every: 0.1) {
-        !apps(skyID).isEmpty && apps(skyID).first?.isFinishedLaunching == true
-      }
-      try checkInterrupt()
+    let initial = apps(skyID)
+    if initial.isEmpty && (options.check || options.noLaunch) {
+      throw Failure("Skydive is closed. Inspect before setup.", 69, "skydive_closed")
     }
-    let matches = apps(skyID)
-    guard !matches.isEmpty else {
-      throw Failure(
-        "Skydive did not start. Open it from ChatGPT and complete setup.", 69, "open_skydive")
-    }
-    guard matches.count == 1, let app = matches.first else {
-      throw Failure("Close extra copies of Skydive, then retry --check.", 75, "multiple_instances")
-    }
-    try verify(app, skyID)
-    return (app, cold)
+    return try launch(deadline: now() + 45, existing: initial.first, passive: options.check || options.noLaunch)
   }
 }

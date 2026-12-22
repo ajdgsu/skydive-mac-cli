@@ -14,14 +14,14 @@ func titleTask(_ request: TitleRequest, _ options: Options, _ session: Session, 
   let previous = NSWorkspace.shared.frontmostApplication
   var completed = false
   defer {
-    // Leave uncertain submissions running. A later retry could duplicate work.
+    // The caller verifies session termination before emitting a result.
     if !session.sent {
       session.finish(cancel: true)
     } else if completed, session.requested, !options.keepOpen,
       waitFor(1.5, every: 0.08, { session.idle() && session.item("Hide Composer") != nil }),
-      let f = session.field(), value(f) == "", session.idle()
+      let f = session.field(), session.canCompose
     {
-      if session.press("Hide Composer") {
+      if session.hideEmptyComposer(f) {
         waitFor(2.5, every: 0.06, cleanup: true) {
           session.launcher() == nil && session.item("Show Composer") != nil
         }
@@ -38,12 +38,13 @@ func titleTask(_ request: TitleRequest, _ options: Options, _ session: Session, 
   // If the CLI had to activate Skydive, give the target back its place before
   // work begins. Never displace a third app the user has switched to.
   if !options.noActivate, let previous, previous != session.sky,
-    session.sky.isActive, !previous.isTerminated
+    session.sky.isActive, !previous.isTerminated, session.canCompose
   {
     _ = previous.activate(options: [])
   }
 
   var doneAt: Double?
+  var recovery = UnavailableRecovery()
   while now() < deadline {
     try checkInterrupt()
     if session.sky.isTerminated {
@@ -62,7 +63,7 @@ func titleTask(_ request: TitleRequest, _ options: Options, _ session: Session, 
     if let title {
       if let reply = request.parse(title) {
         completed = true
-        if let demo, !reply.blocked {
+        if let demo, reply.kind == .answer {
           let rendered = try Answer(reply.answer, format: reply.lines ? .lines : .text)
           guard rendered.text == demo.expected else {
             throw Failure("The demo expected \(demo.expected). Check the displayed calculation.", 3)
@@ -78,6 +79,8 @@ func titleTask(_ request: TitleRequest, _ options: Options, _ session: Session, 
           "title_unconfirmed")
       }
       if doneAt == nil { doneAt = now() }
+    } else {
+      try recovery.inspect(session, store: store, deadline: deadline)
     }
     pauseFor(0.10)
   }

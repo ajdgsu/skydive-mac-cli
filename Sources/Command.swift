@@ -194,6 +194,8 @@ final class Console {
   let start = now()
   var timing = false, interactive = false
   var mode: String?
+  var retryAttempts = 0
+  var stopState = "not-submitted"
   var fallback: String?
   var drawn = false
   var ms: Int { Int((now() - start) * 1000) }
@@ -221,6 +223,9 @@ final class Console {
     var obj = fields
     obj["version"] = version
     obj["submitted"] = submitted
+    obj["stop_state"] = stopState
+    obj["launch_attempts"] = Setup.launchAttempts
+    obj["retry_attempts"] = retryAttempts
     if let mode { obj["mode"] = mode }
     if let fallback { obj["fallback_reason"] = fallback }
     if !Installer.installed.isEmpty { obj["skill_paths"] = Installer.installed }
@@ -249,7 +254,7 @@ let wantsJSON = preFlags.contains("--json")
 var interrupted = false
 var signals = [DispatchSourceSignal]()
 func installSignals() {
-  for number in [SIGINT, SIGTERM] {
+  for number in [SIGINT, SIGTERM, SIGHUP] {
     signal(number, SIG_IGN)
     let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
     source.setEventHandler { interrupted = true }

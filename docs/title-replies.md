@@ -16,7 +16,7 @@ The first desktop task may briefly activate Skydive when opening the composer. T
 
 ## Correlating a reply
 
-The CLI asks Skydive to end the task with a one-line title such as `OK Harbor Point, 09:16, platform 07 A1B2C3D4`. A blocked task uses `NO` and a short reason. The ending marker is random for each run. It helps detect missing or truncated replies. It cannot establish whether the answer is true.
+The CLI asks Skydive to end the task with a one-line title such as `OK Harbor Point, 09:16, platform 07 A1B2C3D4`. A blocked task uses `NO` and a short reason. A task needing a user decision uses `ASK` with the question, work already done and remaining steps, then ends without waiting. Both exit with code 4 (`blocked` or `clarification`). In JSON, `feedback` carries the verified title text separately from success. If shutdown is unconfirmed after parsing, code 2 and `stop_unconfirmed` take precedence; any available feedback is informational only. Never replay a request based on feedback. The ending marker is random for each run. It helps detect missing or truncated replies. It cannot establish whether the answer is true.
 
 On this build of Skydive, a local SQLite database contains the typed request, state and title. The CLI requires a single supported profile, opens the database read-only, and records the highest existing task ID before sending. It only accepts a newer typed task with the exact submitted prompt and a consistent task and submission ID. It waits for a completed state and validates both ends of the title. It never reads conversation history to retrieve a reply.
 

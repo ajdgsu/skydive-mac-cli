@@ -27,7 +27,11 @@ bin/$(NAME): build/$(NAME)-arm64 build/$(NAME)-x86_64 | bin
 build/title-tests: tests/TitleReplyTests.swift $(filter-out Sources/main.swift,$(SRC)) | build
 	xcrun swiftc -swift-version 5 -warnings-as-errors $^ -o $@
 
-test: build/$(NAME) build/title-tests
+build/launch-tests: tests/LaunchStateTests.swift Sources/LaunchState.swift | build
+	xcrun swiftc -swift-version 5 -warnings-as-errors $^ -o $@
+
+test: build/$(NAME) build/title-tests build/launch-tests
+	./build/launch-tests
 	/bin/sh tests/cli.sh $<
 	./build/title-tests
 

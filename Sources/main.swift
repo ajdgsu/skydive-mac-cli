@@ -93,10 +93,11 @@ func run() throws {
     }
     if !options.json { print("Skill ready in " + Installer.installed.joined(separator: ", ")) }
   }
+  try Session.requireNoPendingTask()
   let (target, cold) = try Setup.resolve(options)
   let session = Session(target)
   if cold {
-    try session.settleAfterLaunch()
+    try session.settleAfterLaunch(acceptedAt: Setup.acceptedAt)
   } else if !options.check, !options.noActivate, session.launcher() != nil, session.idle(),
     session.field() == nil
   {
@@ -113,7 +114,7 @@ func run() throws {
     if options.json {
       var status: [String: Any] = [
         "ok": true, "ready": true, "composer": session.opened ? "closed" : "empty",
-        "version": version, "launched": cold, "accessibility": true,
+        "version": version, "launched": Setup.launchAttempts > 0, "accessibility": true,
       ]
       status["composer_warm"] = session.warm
       status["preferred_mode"] = preferred
@@ -133,8 +134,22 @@ func run() throws {
   console.stage("Starting", live: "Opening Skydive")
   if let store {
     console.mode = "title"
-    let reply = try titleTask(TitleRequest(format: options.format), options, session, store)
-    if reply.blocked { throw Failure(reply.answer, 4) }
+    let reply: TitleReply
+    do {
+      reply = try titleTask(TitleRequest(format: options.format), options, session, store)
+    } catch {
+      try session.settleTask(store: store, completed: false)
+      throw error
+    }
+    do {
+      try session.settleTask(store: store, completed: true)
+    } catch let failure as Failure {
+      if let receipt = reply.stopFailure(failure, format: options.format) { throw receipt }
+      throw failure
+    }
+    // Cleanup keeps pumping the run loop even when a signal arrives.
+    try checkInterrupt()
+    if let rejection = reply.rejection() { throw rejection }
     try Answer(reply.answer, format: reply.lines ? .lines : options.format).output(
       envelope: options.json)
     return
@@ -172,9 +187,19 @@ func run() throws {
   if !hot { receiver.show(focus: false) }
   receiver.armed = true
   let deadline = now() + options.timeout
-  try session.submit()
-  let answer = try receive(receiver, session, deadline: deadline)
+  let answer: String
+  do {
+    try session.submit()
+    answer = try receive(receiver, session, deadline: deadline)
+  } catch {
+    try session.settleTask(store: nil, completed: false)
+    throw error
+  }
   completed = true
+  receiver.armed = false
+  receiver.window.orderOut(nil)
+  try session.settleTask(store: nil, completed: true)
+  try checkInterrupt()
   console.stage("Received")
   if answer.hasPrefix(blocked) {
     throw Failure(
@@ -191,18 +216,20 @@ func run() throws {
 do {
   try run()
 } catch {
-  let error =
-    interrupted
-    ? Failure("Cancelled.", 130) : (error as? Failure ?? Failure("Unable to read input."))
+  let receipt = interrupted ? nil : error as? TitleReplyFailure
+  let failure = interrupted
+    ? Failure("Cancelled.", 130)
+    : (receipt?.failure ?? (error as? Failure) ?? Failure("Unable to read input."))
   console.erase()
   if wantsJSON {
-    console.emit([
-      "help": Setup.guide, "ok": false, "code": error.code, "kind": error.kind,
-      "error": error.message,
-      "retryable": (!submitted && error.kind == "busy"),
-    ])
+    var fields: [String: Any] = [
+      "help": Setup.guide, "ok": false, "code": failure.code, "kind": failure.kind,
+      "error": failure.message, "retryable": (!submitted && failure.kind == "busy"),
+    ]
+    if let feedback = receipt?.feedback { fields["feedback"] = feedback }
+    console.emit(fields)
   } else {
-    stderrWrite("skydive-mac-cli: " + error.message + "\n")
+    stderrWrite("skydive-mac-cli: " + failure.message + "\n")
   }
-  exit(error.code)
+  exit(failure.code)
 }

@@ -1,5 +1,6 @@
 import Foundation
 import SQLite3
+import ApplicationServices
 
 // Offline only. Every TitleStore below receives a temporary root explicitly.
 @main
@@ -14,17 +15,92 @@ struct TitleReplyTests {
   }
 
   static func main() throws {
+    try check(Session.quietDesktop(1, buttons: 0, flags: [.maskAlphaShift]) { _ in 60 })
+    try check(!Session.quietDesktop(1, buttons: 1, flags: []) { _ in 60 })
+    try check(!Session.quietDesktop(1, buttons: 0, flags: [.maskCommand]) { _ in 60 })
+    try check(!Session.quietDesktop(1, buttons: 0, flags: []) { $0 == .rightMouseDragged ? 0 : 60 })
+    var banner = RetryEvidence()
+    banner.observe(role: "AXButton", labels: ["Retry"], actionable: true)
+    banner.observe(role: "AXTextArea", labels: ["Skydive is unavailable"], actionable: true)
+    try check(!banner.eligible)
+    banner.observe(role: "AXStaticText", labels: ["Skydive is unavailable"], actionable: false)
+    try check(banner.eligible)
+    banner.observe(role: "AXButton", labels: ["Retry"], actionable: true)
+    try check(!banner.eligible)
+    var disabled = RetryEvidence()
+    disabled.observe(role: "AXStaticText", labels: ["Skydive is unavailable"], actionable: false)
+    disabled.observe(role: "AXButton", labels: ["Retry"], actionable: false)
+    try check(!disabled.eligible)
+    var budget = RetryBudget()
+    try check(!budget.observe(true, at: 0))
+    try check(!budget.observe(false, at: 1))
+    try check(!budget.observe(true, at: 2))
+    try check(budget.observe(true, at: 3))
+    budget.sent(at: 3)
+    try check(!budget.observe(true, at: 4))
+    try check(!budget.observe(true, at: 7))
+    try check(budget.observe(true, at: 8))
+    budget.sent(at: 8)
+    try check(!budget.observe(true, at: 10))
+    try check(budget.observe(true, at: 23))
+    budget.sent(at: 23)
+    try check(!budget.observe(true, at: 50))
+    try check(!budget.observe(true, at: 100))
+    // Opaque references only. No AX queries or real button presses.
+    let ref = AXUIElementCreateApplication(getpid())
+    var recovery = UnavailableRecovery(), presses = 0
+    for i in 0...50 {
+      recovery.inspect(clock: { Double(i) }, deadline: 60, find: { ref }, authorized: { i >= 3 },
+                       press: { _ in presses += 1; return .success })
+      try check(presses == (i < 3 ? 0 : i < 8 ? 1 : i < 23 ? 2 : 3))
+    }
+    var uncertain = UnavailableRecovery()
+    for i in 0...50 {
+      uncertain.inspect(clock: { Double(i) }, deadline: 60, find: { ref }, authorized: { true },
+                        press: { _ in presses += 1; return .cannotComplete })
+    }
+    try check(presses == 4)
+    var slow = UnavailableRecovery(), slowPresses = 0
+    var clock = 0.0
+    for t in [0.0, 1, 2, 6, 7] {
+      clock = t
+      slow.inspect(clock: { clock }, deadline: 60, find: { ref }, authorized: { true },
+                   press: { _ in slowPresses += 1; clock += 1; return .success })
+      try check(slowPresses == (t < 1 ? 0 : t < 7 ? 1 : 2))
+    }
     let request = TitleRequest()
     let marker = request.marker
     let answer = "Café ☕️ 09:16"
     let title = "OK \(answer) \(marker)"
     let prompt = "Task: " + request.instructions("What's the \"départ\" time?")
     try check(prompt.contains(marker))
-    try check(request.parse(title) == TitleReply(answer: answer, blocked: false))
-    try check(request.parse("NO Locked \(marker)") == TitleReply(answer: "Locked", blocked: true))
+    try check(request.parse(title) == TitleReply(answer: answer, kind: .answer))
+    try check(request.parse("NO Locked \(marker)") == TitleReply(answer: "Locked", kind: .blocked))
+    try check(request.parse("ASK Choose A or B \(marker)") == TitleReply(answer: "Choose A or B", kind: .clarification))
+    try check(request.parse("ASK <question> \(marker)") == nil)
+    try check(request.parse("ASK question\nmore \(marker)") == nil)
+    let blocked = request.parse("NO Partial work; still needs approval \(marker)")!
+    try check(blocked.rejection()?.failure.code == 4)
+    try check(blocked.rejection()?.feedback == [
+      "type": "blocked", "message": blocked.answer, "source": "verified-title",
+    ])
+    let clarification = request.parse("ASK Which account should I use? \(marker)")!
+    try check(clarification.rejection()?.failure.kind == "clarification")
+    try check(clarification.rejection()?.feedback["type"] == "clarification")
+    let stop = Failure("Task unresolved", 2, "stop_unconfirmed")
+    try check(clarification.stopFailure(stop, format: .text)?.failure.kind == stop.kind)
+    try check(clarification.stopFailure(Failure("cancel", 130), format: .text) == nil)
+    try checkTaskLength(request.instructions(String(repeating: "a", count: 7600)))
+    try check(clarification.stopFailure(stop, format: .text)?.feedback["message"] == clarification.answer)
+    let good = request.parse("OK Done \(marker)")!
+    try check(good.stopFailure(stop, format: .text)?.feedback == [
+      "type": "answer", "message": "Done", "source": "verified-title",
+    ])
+    let malformed = request.parse("OK not lines \(marker)")!
+    try check(malformed.stopFailure(stop, format: .lines)?.feedback == nil)
     for bad in [
       "", answer, "OK \(answer)", title + " extra", "OK x WRONG", "OK  \(marker)",
-      "OK <answer> \(marker)", "NO <reason> \(marker)", "MAYBE x \(marker)",
+      "OK <answer> \(marker)", "NO <reason> \(marker)", "ASK <question> \(marker)", "MAYBE x \(marker)",
       "OK a… \(marker)", "OK a... \(marker)", "OK \(marker) \(marker)",
       "OK a\nb \(marker)", "OK a\0b \(marker)", "OK a\u{202E}b \(marker)",
       "OK " + String(repeating: "🙂", count: 16382) + " " + marker,
@@ -41,6 +117,7 @@ struct TitleReplyTests {
     try check(nestedLines?.lines == true && nestedLines?.answer == many)
     try check(request.parse("OK LINES OF CODE \(marker)")?.lines == false)
     let lines = try Answer(many, format: .lines)
+    try check(nestedLines?.stopFailure(stop, format: .text)?.feedback["message"] == lines.text)
     try check(lines.text == "first\n\nlast" && lines.lines == ["first", "", "last"])
     let original = #"C:\new\notes"#
     try check(Answer(original, format: .text).text == original)
@@ -84,6 +161,14 @@ struct TitleReplyTests {
     func store() throws -> TitleStore { try TitleStore(root: root) }
     try fm.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: root) }
+    let pending = root.appendingPathComponent("task.pending")
+    try Session.reserveTaskMarker(at: pending.path)
+    try rejects("pending_task") { try Session.reserveTaskMarker(at: pending.path) }
+    try check((try Data(contentsOf: pending)).isEmpty)
+    try fm.removeItem(at: pending)
+    try fm.createSymbolicLink(at: pending, withDestinationURL: root.appendingPathComponent("absent"))
+    try rejects("pending_task") { try Session.reserveTaskMarker(at: pending.path) }
+    try fm.removeItem(at: pending)
     try rejects("title_store") { _ = try store() }
     try check(!fm.fileExists(atPath: file.path))
 
@@ -141,8 +226,17 @@ struct TitleReplyTests {
     try put(4, "running")
     try sql("COMMIT")
     try check(reader.completedTitle(prompt: prompt) == nil)
+    try check(reader.ownsRunningTask(prompt))
+    try check(!reader.matchedCompletion)
+    try put(4, "active")
+    try check(reader.ownsRunningTask(prompt))
+    try put(5, "running", text: "unrelated")
+    try check(!reader.ownsRunningTask(prompt))
+    try sql("DELETE FROM tasks WHERE id=5")
     try put(4, "done", value: "Working")
+    try check(!reader.ownsRunningTask(prompt))
     try check(reader.completedTitle(prompt: prompt).flatMap(request.parse) == nil)
+    try check(reader.matchedCompletion)
     try put(4, "done")
     try put(5, "done", text: prompt + "!", value: "unrelated")
     try check(reader.completedTitle(prompt: prompt) == title)
@@ -153,11 +247,15 @@ struct TitleReplyTests {
     try put(4, "done", value: "OK " + atLimit + "1 " + marker)
     try rejects("reply_too_large") { _ = try reader.completedTitle(prompt: prompt) }
 
+    try check(reader.matchedCompletion)
     try put(4, "done", submission: "different")
     try rejects("title_unconfirmed") { _ = try reader.completedTitle(prompt: prompt) }
+    try check(!reader.matchedCompletion)
     try put(4, "done")
+    try check(reader.completedTitle(prompt: prompt) == title)
     try put(6, "done")
     try rejects("title_unconfirmed") { _ = try reader.completedTitle(prompt: prompt) }
+    try check(!reader.matchedCompletion)
     try sql("DELETE FROM tasks WHERE id=4")  // same submission, different row
     try rejects("title_unconfirmed") { _ = try reader.completedTitle(prompt: prompt) }
     try sql("DELETE FROM tasks WHERE id=6")
